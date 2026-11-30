@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { StrictMode } from 'react';
 import {
   fireEvent,
   render,
@@ -68,7 +69,35 @@ function installRectMocks(container) {
   return { wrapper, handle };
 }
 
-describe('RichTextEditor image resizing', () => {
+describe('RichTextEditor', () => {
+  it.each([
+    ['text', '<p>Saved slide</p>'],
+    ['video', '<p>Saved slide</p><div data-video-embed="" data-src="https://www.youtube.com/embed/Iw6S_8N_LEU?start=42"><iframe allowfullscreen="true" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" title="Embedded video" src="https://www.youtube.com/embed/Iw6S_8N_LEU?start=42" width="560" height="315"></iframe></div><p></p>'],
+  ])('loads a saved %s slide while the placeholder changes', async (type, html) => {
+    const onChange = vi.fn();
+    const view = render(
+      <StrictMode>
+        <RichTextEditor value="" placeholder="Write the question here" onChange={onChange} enableVideo />
+      </StrictMode>
+    );
+    await waitFor(() => expect(screen.getByRole('textbox')).toBeVisible());
+
+    // QuestionEditor hydrates the saved slide after mounting with an empty
+    // question form, changing both content and the useEditor dependencies.
+    view.rerender(
+      <StrictMode>
+        <RichTextEditor value={html} placeholder="Write the slide content here" onChange={onChange} enableVideo />
+      </StrictMode>
+    );
+
+    await waitFor(() => expect(screen.getByRole('textbox')).toHaveTextContent('Saved slide'));
+    if (type === 'video') {
+      expect(view.container.querySelector('.tiptap-video-embed iframe'))
+        .toHaveAttribute('src', 'https://www.youtube.com/embed/Iw6S_8N_LEU?start=42');
+    }
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('does not replace newer TipTap content with a delayed parent acknowledgement', async () => {
     const onChange = vi.fn();
     const view = render(<RichTextEditor value="" onChange={onChange} />);

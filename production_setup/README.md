@@ -769,6 +769,8 @@ From the repository root (where you have the source code):
 ./scripts/build-images.sh --tag security-update --pull --no-cache
 ```
 
+The client build installs dependencies from `client/package-lock.json` inside the image. `client/.dockerignore` excludes host `node_modules`, build output, local environment files, and test artifacts. Keep this file in source checkouts used for builds: copying host dependencies over the container installation can mix incompatible bundler versions or native binaries and fail during `npm run build` (for example, `chunk.trackExternalMemory is not a function`). After updating the ignore file, rerun the same build command; clearing Docker's cache or deleting local dependencies is unnecessary.
+
 `production_setup/docker-compose.yml` already uses pre-built images. You can override the default tags in `.env` and set the runtime release label:
 
 ```env
