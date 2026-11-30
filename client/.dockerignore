@@ -1,0 +1,12 @@
+# Install dependencies inside the image for its platform and lockfile.
+node_modules
+dist
+
+# Local configuration and generated development/test artifacts.
+.env
+.env.*
+!.env.example
+coverage
+playwright-report
+test-results
+*.log
