@@ -1,6 +1,6 @@
 services:
   mongo:
-    image: mongo:7
+    image: mongo:7.0.48
     command: ["mongod", "--port", "${MONGO_PORT:?Set MONGO_PORT in .env}", "--wiredTigerCacheSizeGB", "${MONGO_WIREDTIGER_CACHE_SIZE_GB:-0.25}"]
     ports:
       - "${MONGO_PORT:?Set MONGO_PORT in .env}:${MONGO_PORT:?Set MONGO_PORT in .env}"
@@ -9,7 +9,7 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine
     command: ["redis-server", "--port", "${REDIS_PORT:-6379}"]
     ports:
       - "${REDIS_PORT:-6379}:${REDIS_PORT:-6379}"

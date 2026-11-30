@@ -1,7 +1,7 @@
 # Dockerfile for the load-testing seed script.
 # The setup/run helpers build and run this image directly with `docker build`
 # and `docker run`, so host Node.js is not required for seeding/cleanup.
-FROM node:24-alpine
+FROM node:24.22.3-alpine
 
 WORKDIR /app
 

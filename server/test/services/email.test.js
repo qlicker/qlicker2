@@ -106,6 +106,17 @@ describe('email delivery through SMTP', () => {
     ['verification', sendVerificationEmail],
     ['password reset', sendPasswordResetEmail],
   ])('%s recipient parsing', (_name, send) => {
+    it('renders profile names as text instead of injected email HTML', async () => {
+      await send({
+        emails: [{ address: 'student@example.com' }],
+        profile: { firstname: '<a href="https://evil.example">Sign in</a> & \'Ada\'' },
+      }, 'test-token');
+      const message = messages.at(-1).replace(/=\r\n/g, '').replace(/=([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      expect(message).toContain('&lt;a href=&quot;https://evil.example&quot;&gt;Sign in&lt;/a&gt; &amp; &#39;Ada&#39;');
+      expect(message).not.toContain('<a href="https://evil.example">');
+      expect(envelopes.at(-1)).toEqual(['student@example.com']);
+    });
+
     it.each(advisoryAddresses)('rejects stored %s header syntax without sending mail', async (_advisory, address) => {
       const count = messages.length;
       await expect(send({ emails: [{ address }] }, 'advisory-token')).rejects.toThrow('Invalid account email recipient');

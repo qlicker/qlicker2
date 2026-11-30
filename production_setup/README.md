@@ -790,7 +790,29 @@ for container in $(docker compose ps -q server system-monitor); do
 done
 ```
 
-For the October 2026 security fixes, the Node 24 images must report **24.22.1 or newer** ([Node release notes](https://nodejs.org/en/blog/release/v24.22.1)). Nodemailer must report **10.1.4 or newer**; this checkout requires **10.4.0 or newer within 10.x**. Record the image IDs and registry digests in your deployment log and smoke-test verification and password-reset delivery. Source changes and mutable Dockerfile tags alone do not establish which runtime is deployed. The PHP/SimpleSAMLphp image belongs only to the [isolated local SSO test environment](../ssoserver/README.md).
+The Node 24 images must report **24.22.3 or newer** ([Node security release notes](https://nodejs.org/en/blog/release/v24.22.3)). This checkout requires Nodemailer **10.6.2 or newer within 10.x**. Record the image IDs and registry digests in your deployment log and smoke-test verification and password-reset delivery. Source changes and mutable Dockerfile tags alone do not establish which runtime is deployed. The PHP/SimpleSAMLphp image belongs only to the [isolated local SSO test environment](../ssoserver/README.md).
+
+### Security updates for infrastructure
+
+The production stack pins Redis **7.4.12-alpine**, MongoDB and the backup manager **7.0.48**, Nginx **1.30.8-alpine** (stable), and Certbot **v5.10.0**. The application and seeder Dockerfiles pin Node **24.22.3-alpine**; the client also uses Nginx **1.30.8-alpine**. Review these pins regularly and rebuild with `--pull` to refresh distribution packages within the image tags.
+
+Redis 7.4.8 is affected by authenticated potential remote-code-execution flaws, including CVE-2026-23479 and CVE-2026-25243 ([Redis advisory](https://redis.io/blog/security-advisory-cve202623479-cve202625243-cve-2026-25588-cve202625589-cve-2026-23631/)). The 7.4.12 pin also includes subsequent fixes in [7.4.11](https://github.com/redis/redis/releases/tag/7.4.11) and [7.4.12](https://github.com/redis/redis/releases/tag/7.4.12). MongoDB [7.0.48](https://www.mongodb.com/docs/manual/release-notes/7.0/) and the current [Nginx stable release](https://nginx.org/en/security_advisories.html) include further security fixes. Authentication and private networking remain required.
+
+Copy the updated Compose file onto the deployment host, preserving local configuration. Schedule a maintenance window: replacing MongoDB and Redis interrupts active connections. From `production_setup/`, take a successful backup and replace the infrastructure containers:
+
+```bash
+./backup.sh --label manual && \
+  docker compose pull mongo backup-manager redis nginx certbot && \
+  docker compose up -d --wait mongo backup-manager redis nginx certbot
+
+docker compose exec redis redis-server --version
+docker compose exec mongo mongod --version
+docker compose exec nginx nginx -v
+docker compose run --rm --no-deps --entrypoint certbot certbot --version
+docker compose ps
+```
+
+`update.sh` refreshes application images and restarts Nginx, but does **not** pull or recreate MongoDB, Redis, the backup manager, or Certbot. Run the infrastructure steps above as well as the application rebuild/recreation steps. Retain existing database volumes. Check application health, cross-replica live updates, email verification/password reset, and the next scheduled backup after deployment; record running versions and image digests. A clean source audit cannot establish that deployed containers have been patched.
 
 ---
 

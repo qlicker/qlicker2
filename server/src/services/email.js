@@ -4,6 +4,12 @@ import config from '../config/index.js';
 
 let transporter = null;
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character]);
+}
+
 function accountRecipient(user) {
   const address = user.emails?.[0]?.address;
   // Account addresses must be a single bare mailbox, not an RFC 5322 header.
@@ -91,7 +97,7 @@ export async function sendVerificationEmail(user, token) {
     from: `"Qlicker" <noreply@qlicker.app>`,
     to: recipient,
     subject: 'Verify your Qlicker email',
-    html: `<p>Hello ${user.profile?.firstname || ''},</p>
+    html: `<p>Hello ${escapeHtml(user.profile?.firstname || '')},</p>
 <p>Please verify your email by clicking the link below:</p>
 <p><a href="${verifyUrl}">${verifyUrl}</a></p>`,
   });
@@ -109,7 +115,7 @@ export async function sendPasswordResetEmail(user, token) {
     from: `"Qlicker" <noreply@qlicker.app>`,
     to: recipient,
     subject: 'Reset your Qlicker password',
-    html: `<p>Hello ${user.profile?.firstname || ''},</p>
+    html: `<p>Hello ${escapeHtml(user.profile?.firstname || '')},</p>
 <p>You requested a password reset. Click the link below to set a new password:</p>
 <p><a href="${resetUrl}">${resetUrl}</a></p>
 <p>If you did not request this, please ignore this email.</p>`,
