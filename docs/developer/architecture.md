@@ -57,6 +57,13 @@ Important frontend entry points:
 - `client/src/i18n/` contains locale files and translation configuration.
 - `client/e2e/` contains role-oriented Playwright workflows and the opt-in manual screenshot capture.
 
+The shared `RichTextEditor` uses TipTap for question and slide content, including
+video embeds. Loading a saved slide changes the placeholder and can recreate the
+TipTap instance. Synchronization effects must skip destroyed instances before
+reading content or updating editability; the next render supplies the replacement.
+The browser regression in `client/e2e/session-video-slides.spec.js` covers toolbar
+video insertion, saving, reopening, and editing again after a page reload.
+
 ## Backend structure
 
 Important backend areas:
