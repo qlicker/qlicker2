@@ -689,15 +689,36 @@ Run it from a checkout of the same Qlicker revision that matches the deployment.
 
 ### Standard Update
 
+Build and push the server/client images on your build machine, using the registry and tags configured by `SERVER_IMAGE` and `CLIENT_IMAGE` in production. For example, from the full source checkout:
+
 ```bash
+./scripts/build-images.sh --registry ghcr.io/yourorg --tag latest --pull --no-cache --push
+```
+
+On the production host, only `production_setup/`, its existing `.env`, Bash, and Docker with Compose v2 are needed. Run during a maintenance window:
+
+```bash
+cd /path/to/production_setup
 ./update.sh
 ```
 
-This will:
-1. Create a pre-update backup
-2. Pull latest images (or rebuild if using local builds)
-3. Restart services with zero downtime (rolling restart)
-4. Run a health check
+The script performs the complete update:
+
+1. Validates the Compose configuration, required services, running MongoDB, and Compose support for `--wait-timeout`.
+2. Pulls **all configured images**, including Redis, MongoDB, the backup manager, Nginx, and Certbot, before interrupting service. A failed pull aborts with the existing stack running.
+3. Stops public traffic, API replicas, client, monitor, backup scheduler, and certificate renewal. MongoDB and Redis remain available for the backup.
+4. Runs a manual MongoDB backup through the backup-manager image and its configured `/backups` mount. This supports custom `BACKUP_HOST_PATH` values without host MongoDB tools. A backup failure aborts and restarts the previously running services using their existing containers/images.
+5. Applies MongoDB/Redis image or configuration changes, retaining their volumes. Unchanged database containers are not forcibly recreated.
+6. Updates the API replicas, monitor, and client, then checks the internal health endpoint of **every API replica**, including Redis configuration, before reopening traffic.
+7. Starts and validates Nginx, resumes the backup manager and Certbot, and prints running image IDs and service status.
+
+Expect an outage for the backup and service startup; this is not a zero-downtime rollout. The backup covers MongoDB, not uploaded files or external object storage. Keep your regular file/object backups. Afterward, check login, live updates, SMTP/SSO, and the next scheduled backup.
+
+For ordinary application releases, building/pushing the configured tags and running `./update.sh` is sufficient. When a release changes infrastructure image pins or deployment scripts, first copy the updated deployment files into the **existing** production directory. Preserve `.env`, local Compose customizations, project name, secrets, certificates, and volumes. The script follows the local Compose pins; it does not download deployment files or choose new major versions automatically. If you publish a new application tag instead of reusing the configured tag, update `SERVER_IMAGE`, `CLIENT_IMAGE`, and `APP_VERSION` in `.env` first.
+
+`--timeout 300` increases the default readiness timeout of 180 seconds per stage/replica. `--no-backup` explicitly skips the pre-update backup. Unknown options and the obsolete `--build` option fail before changing anything. There is no automatic source-build fallback when pulling fails.
+
+If replacement fails, the command exits nonzero and prints recovery guidance; it does not automatically downgrade databases or restore old data. Inspect `docker compose ps` and `docker compose logs --tail=100`, correct the error, and rerun the updater. Failures before API readiness leave public traffic stopped. Failures after the proxy starts may leave a partially updated, reachable stack; always use the exit status and inspect the reported stage. Keep existing volumes. Use your previous application image tags for an application rollback; database recovery requires a separate, deliberate restore procedure.
 
 ### Enabling MongoDB and Redis Authentication on an Existing Live Deployment
 
@@ -742,11 +763,9 @@ The bundled CSP allowlist covers Qlicker itself, the default Jitsi SaaS domains 
 
 If the migration is interrupted, use the saved `.env` / `docker-compose.yml` snapshots plus the fresh backup archive noted by the script to recover manually.
 
-### Force Rebuild from Source
+### Rebuild Published Images
 
-```bash
-./update.sh --build
-```
+Run `scripts/build-images.sh --pull --no-cache --push` in the full source checkout on your build machine, with the registry/tag arguments shown above. Then run `./update.sh` in production. The production Compose file contains prebuilt image references and cannot rebuild application source by itself.
 
 ### Skip Pre-Update Backup
 
@@ -780,7 +799,7 @@ APP_VERSION=vX.Y.Z
 ENABLE_API_DOCS=false
 ```
 
-For a security rebuild, use the new image tags in `.env` and recreate the API replicas, system monitor, and client with `docker compose up -d --force-recreate server system-monitor client` from `production_setup/`. Pull your published application images first if building on another host. `--no-cache` alone does not refresh mutable base-image tags; use `--pull` too.
+For a security rebuild, publish the images, use the new image tags in `.env`, and run `./update.sh` from `production_setup/`. It pulls the images and replaces the API replicas, system monitor, and client as needed. `--no-cache` alone does not refresh mutable base-image tags; use `--pull` too.
 
 Verify the deployed containers after replacement, including every API replica:
 
@@ -800,21 +819,22 @@ The production stack pins Redis **7.4.12-alpine**, MongoDB and the backup manage
 
 Redis 7.4.8 is affected by authenticated potential remote-code-execution flaws, including CVE-2026-23479 and CVE-2026-25243 ([Redis advisory](https://redis.io/blog/security-advisory-cve202623479-cve202625243-cve-2026-25588-cve202625589-cve-2026-23631/)). The 7.4.12 pin also includes subsequent fixes in [7.4.11](https://github.com/redis/redis/releases/tag/7.4.11) and [7.4.12](https://github.com/redis/redis/releases/tag/7.4.12). MongoDB [7.0.48](https://www.mongodb.com/docs/manual/release-notes/7.0/) and the current [Nginx stable release](https://nginx.org/en/security_advisories.html) include further security fixes. Authentication and private networking remain required.
 
-Copy the updated Compose file onto the deployment host, preserving local configuration. Schedule a maintenance window: replacing MongoDB and Redis interrupts active connections. From `production_setup/`, take a successful backup and replace the infrastructure containers:
+Copy the updated `update.sh` and merge the Compose image pins onto the deployment host, preserving local configuration. Build and push the application images as described above, then run:
 
 ```bash
-./backup.sh --label manual && \
-  docker compose pull mongo backup-manager redis nginx certbot && \
-  docker compose up -d --wait mongo backup-manager redis nginx certbot
+./update.sh
+```
 
+This performs the backup, infrastructure replacement, application update, and readiness checks. No separate database restart or `enable-db-auth.sh` migration is required. Retain existing database volumes and verify the running versions afterward:
+
+```bash
 docker compose exec redis redis-server --version
 docker compose exec mongo mongod --version
 docker compose exec nginx nginx -v
-docker compose run --rm --no-deps --entrypoint certbot certbot --version
-docker compose ps
+docker compose exec certbot certbot --version
 ```
 
-`update.sh` refreshes application images and restarts Nginx, but does **not** pull or recreate MongoDB, Redis, the backup manager, or Certbot. Run the infrastructure steps above as well as the application rebuild/recreation steps. Retain existing database volumes. Check application health, cross-replica live updates, email verification/password reset, and the next scheduled backup after deployment; record running versions and image digests. A clean source audit cannot establish that deployed containers have been patched.
+Record the image IDs printed by the updater and check application health, cross-replica live updates, email verification/password reset, and the next scheduled backup. A clean source audit cannot establish that deployed containers have been patched.
 
 ---
 
@@ -830,7 +850,7 @@ production_setup/
 ├── init-from-legacy.sh     # Initialize from legacy MongoDB dump
 ├── sanitize-s3.js          # Self-contained DB rewrite + S3 ACL script
 ├── sanitize-s3.sh          # Host-side wrapper to run sanitize-s3.js in Docker
-├── update.sh               # Pull/rebuild and restart
+├── update.sh               # Pull published images, back up, update, and verify
 ├── backup-manager.sh       # Scheduled-backup service loop and health reporting
 ├── backup.sh               # Create MongoDB backup
 ├── restore.sh              # Restore from backup

@@ -1,148 +1,184 @@
 #!/usr/bin/env bash
-# =============================================================================
-# Qlicker Production — Update Script
-# =============================================================================
-# Pulls the latest Docker images and performs a rolling restart.
-# If using locally built images, rebuilds them first.
-#
-# Usage:
-#   ./update.sh              # Pull/rebuild and restart
-#   ./update.sh --build      # Force rebuild from source
-#   ./update.sh --no-backup  # Skip pre-update backup
-# =============================================================================
+# Update an existing production_setup-only installation from published images.
+# Build and push images on the build machine with scripts/build-images.sh.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
-FORCE_BUILD=false
 SKIP_BACKUP=false
-SERVER_IMAGE="${SERVER_IMAGE:-qlicker/qlicker-server:latest}"
-CLIENT_IMAGE="${CLIENT_IMAGE:-qlicker/qlicker-client:latest}"
+WAIT_TIMEOUT=180
+MAINTENANCE_STARTED=false
+REPLACEMENT_STARTED=false
+PREVIOUSLY_RUNNING=()
 
-for arg in "$@"; do
-  case "$arg" in
-    --build)    FORCE_BUILD=true ;;
+info()  { printf '[INFO]  %s\n' "$*"; }
+error() { printf '[ERROR] %s\n' "$*" >&2; }
+usage() {
+  cat <<'EOF'
+Usage: ./update.sh [--no-backup] [--timeout SECONDS]
+  Pull all configured images, stop application writes, back up MongoDB,
+  update the stack, and check every API replica before reopening traffic.
+  --no-backup       Explicitly skip the pre-update database backup
+  --timeout N      Readiness timeout per stage/replica (default: 180 seconds)
+
+Run during a maintenance window. Existing volumes and .env are preserved.
+Build/push application images elsewhere; this script needs only production_setup/.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --no-backup) SKIP_BACKUP=true ;;
-    --help|-h)
-      echo "Usage: ./update.sh [--build] [--no-backup]"
-      echo "  --build      Force rebuild of Docker images from source"
-      echo "  --no-backup  Skip the pre-update database backup"
-      exit 0
+    --timeout)
+      shift
+      if [[ ! "${1:-}" =~ ^[1-9][0-9]*$ ]]; then
+        error '--timeout requires a positive integer in seconds.'
+        exit 1
+      fi
+      WAIT_TIMEOUT="$1"
       ;;
+    --build)
+      error '--build is not supported by the image-only production stack. Build and push with scripts/build-images.sh on your build machine, then run ./update.sh here.'
+      exit 1
+      ;;
+    --help|-h) usage; exit 0 ;;
+    *) error "Unknown option: $1"; usage >&2; exit 1 ;;
   esac
+  shift
 done
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
-info()  { printf "${GREEN}[INFO]${NC}  %s\n" "$*"; }
-warn()  { printf "${YELLOW}[WARN]${NC}  %s\n" "$*"; }
-error() { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
+cd "$SCRIPT_DIR"
+if [ ! -f .env ]; then
+  error '.env is missing. Run this script in your existing production_setup installation.'
+  exit 1
+fi
+# Let Compose parse .env; do not execute it as shell code. Shell-level Compose
+# project settings still apply, just as with ordinary docker compose commands.
+COMPOSE=(docker compose --project-directory "$SCRIPT_DIR" --env-file "$SCRIPT_DIR/.env" -f "$SCRIPT_DIR/docker-compose.yml")
 
-show_image_details() {
-  local label="$1"
-  local image_ref="$2"
-  local repo_digest
-  local image_id
-
-  repo_digest="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}<none>{{end}}' "$image_ref" 2>/dev/null || true)"
-  image_id="$(docker image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null || true)"
-
-  info "$label image: $image_ref"
-  info "$label digest: ${repo_digest:-<unavailable>}"
-  info "$label image ID: ${image_id:-<unavailable>}"
+on_exit() {
+  local status=$?
+  trap - EXIT
+  if [ "$status" -ne 0 ] && [ "$MAINTENANCE_STARTED" = true ]; then
+    if [ "$REPLACEMENT_STARTED" = false ]; then
+      error 'Update aborted before container replacement. Restarting previously running application services with their existing images.'
+      if [ "${#PREVIOUSLY_RUNNING[@]}" -gt 0 ]; then
+        "${COMPOSE[@]}" start "${PREVIOUSLY_RUNNING[@]}" || error 'Could not restart all previous services. Inspect docker compose ps and logs.'
+      fi
+    else
+      error 'Update failed after replacement started; no automatic database downgrade was attempted.'
+      error 'Inspect docker compose ps and docker compose logs --tail=100. Fix the error and rerun ./update.sh; do not remove database volumes.'
+    fi
+  fi
+  exit "$status"
 }
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-pull_image() {
-  local label="$1"
-  local image_ref="$2"
-
-  info "Force-pulling $label image from registry: $image_ref"
-  info "This refreshes the tag from the registry even if the same tag already exists on this server."
-  docker pull "$image_ref"
-  show_image_details "$label" "$image_ref"
-}
-
-# Load .env
-if [ -f "$SCRIPT_DIR/.env" ]; then
-  set -a; . "$SCRIPT_DIR/.env"; set +a
-else
-  error ".env file not found. Run ./setup.sh first."
+"${COMPOSE[@]}" config -q
+up_help=$("${COMPOSE[@]}" up --help)
+if [[ "$up_help" != *'--wait-timeout'* ]]; then
+  error 'Docker Compose v2 with up --wait and --wait-timeout is required. Upgrade Compose before updating.'
+  exit 1
+fi
+services=$("${COMPOSE[@]}" config --services)
+for service in mongo redis server system-monitor client nginx backup-manager certbot; do
+  if [[ $'\n'"$services"$'\n' != *$'\n'"$service"$'\n'* ]]; then
+    error "Required production service is missing: $service"
+    exit 1
+  fi
+done
+mongo_container=$("${COMPOSE[@]}" ps -q mongo)
+if [ -z "$mongo_container" ]; then
+  error 'No running MongoDB container found for this Compose project. Check the deployment directory/project name; use the setup procedure for a new installation.'
   exit 1
 fi
 
-SERVER_IMAGE="${SERVER_IMAGE:-qlicker/qlicker-server:latest}"
-CLIENT_IMAGE="${CLIENT_IMAGE:-qlicker/qlicker-client:latest}"
+info 'Pulling all configured application and infrastructure images before interrupting service.'
+"${COMPOSE[@]}" config --images
+# No source-build fallback: a failed registry pull must leave the running stack alone.
+"${COMPOSE[@]}" pull
 
-echo "======================================"
-echo "  Qlicker — Update"
-echo "======================================"
-echo ""
+running_services=$("${COMPOSE[@]}" ps --services --status running)
+# Stop public traffic and writers, including the backup scheduler. Leave the
+# current MongoDB and Redis containers running until the backup has succeeded.
+for service in nginx certbot server client system-monitor backup-manager; do
+  if [[ $'\n'"$running_services"$'\n' == *$'\n'"$service"$'\n'* ]]; then
+    PREVIOUSLY_RUNNING+=("$service")
+  fi
+done
+info 'Beginning maintenance: stopping application traffic and writes.'
+MAINTENANCE_STARTED=true
+if [ "${#PREVIOUSLY_RUNNING[@]}" -gt 0 ]; then
+  "${COMPOSE[@]}" stop "${PREVIOUSLY_RUNNING[@]}"
+fi
 
-# ---- Pre-update backup ------------------------------------------------------
 if [ "$SKIP_BACKUP" = false ]; then
-  info "Creating pre-update backup..."
-  if "$SCRIPT_DIR/backup.sh"; then
-    info "Backup complete."
-  else
-    warn "Backup failed — continuing with update anyway."
-  fi
-  echo ""
-fi
-
-# ---- Pull or rebuild images -------------------------------------------------
-if [ "$FORCE_BUILD" = true ]; then
-  info "Rebuilding Docker images from source..."
-  docker compose -f "$COMPOSE_FILE" build --no-cache server client
-  show_image_details "server" "$SERVER_IMAGE"
-  show_image_details "client" "$CLIENT_IMAGE"
+  info 'Creating a manual database backup using the backup-manager image and configured /backups mount.'
+  # This also handles a custom BACKUP_HOST_PATH without host Node, Mongo tools,
+  # or assumptions about the host-side backup directory. Never start dependencies
+  # here: MongoDB must remain on its current image until the backup completes.
+  "${COMPOSE[@]}" run --rm --no-deps -T --pull never \
+    -e BACKUP_RUNTIME=container --entrypoint /bin/sh \
+    backup-manager /scripts/backup.sh --label manual
+  info 'Backup completed successfully.'
 else
-  info "Refreshing tagged images from the registry."
-  info "Visible docker pull output follows so it is clear the update checks for new image content every time."
-  if pull_image "server" "$SERVER_IMAGE" && pull_image "client" "$CLIENT_IMAGE"; then
-    info "Remote images refreshed."
-  else
-    info "Pull not available (using local builds). Rebuilding..."
-    docker compose -f "$COMPOSE_FILE" build server client
-    show_image_details "server" "$SERVER_IMAGE"
-    show_image_details "client" "$CLIENT_IMAGE"
-  fi
+  info 'Pre-update database backup explicitly skipped (--no-backup).'
 fi
 
-# ---- Rolling restart --------------------------------------------------------
-echo ""
-info "Restarting services..."
+REPLACEMENT_STARTED=true
+info 'Applying MongoDB and Redis image/configuration changes; retaining existing volumes.'
+"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" mongo redis
 
-# Restart server replicas (rolling — Docker Compose restarts one at a time)
-docker compose -f "$COMPOSE_FILE" up -d --no-deps server
-info "Server replicas restarted."
+info 'Updating all API replicas, the system monitor, and client.'
+"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" server system-monitor client
 
-# The collector shares the server image but runs independently of API replicas.
-docker compose -f "$COMPOSE_FILE" up -d --no-deps system-monitor
-info "System monitor restarted."
-
-# Restart client
-docker compose -f "$COMPOSE_FILE" up -d --no-deps client
-info "Client restarted."
-
-# Restart nginx to pick up any config changes
-docker compose -f "$COMPOSE_FILE" up -d --no-deps nginx
-info "Nginx restarted."
-
-# ---- Health check -----------------------------------------------------------
-echo ""
-info "Waiting for health check..."
-sleep 5
-
-DOMAIN="${DOMAIN:-localhost}"
-HEALTH_URL="https://$DOMAIN/api/v1/health"
-
-# Try health check (allow self-signed certs with -k)
-if curl -sSfk "$HEALTH_URL" -o /dev/null 2>/dev/null; then
-  info "Health check passed: $HEALTH_URL"
-else
-  warn "Health check failed or timed out. Check logs:"
-  echo "  docker compose logs -f server"
+# Compose can only check the running state of API services without a configured
+# healthcheck. Probe each replica directly and retry while it finishes startup.
+API_HEALTH_CHECK=$(cat <<'JS'
+const deadline = Date.now() + Number(process.env.UPDATE_HEALTH_TIMEOUT) * 1000;
+let lastError;
+do {
+  try {
+    const response = await fetch(`http://127.0.0.1:${process.env.PORT || 3001}/api/v1/health`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    const health = await response.json();
+    if (!response.ok || health.status !== 'ok' || health.redis !== true) {
+      throw new Error('API or Redis health check failed');
+    }
+    console.log(JSON.stringify(health));
+    process.exit(0);
+  } catch (error) {
+    lastError = error;
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+} while (Date.now() < deadline);
+console.error(`API readiness failed: ${lastError.message}`);
+process.exit(1);
+JS
+)
+api_containers=$("${COMPOSE[@]}" ps -q server)
+if [ -z "$api_containers" ]; then
+  error 'No API replicas are running. Public traffic remains stopped.'
+  exit 1
 fi
+for container in $api_containers; do
+  info "Checking API replica $container"
+  docker exec -e "UPDATE_HEALTH_TIMEOUT=$WAIT_TIMEOUT" "$container" node --input-type=module -e "$API_HEALTH_CHECK"
+done
 
-echo ""
-info "Update complete!"
-docker compose -f "$COMPOSE_FILE" ps
+info 'Starting the public proxy after all API replicas are ready.'
+"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" nginx
+"${COMPOSE[@]}" exec -T nginx nginx -t
+info 'Resuming scheduled backups and certificate renewal.'
+"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" backup-manager certbot
+
+info 'Running container images:'
+containers=$("${COMPOSE[@]}" ps -q)
+for container in $containers; do
+  docker inspect --format '{{.Name}} {{.Image}} {{.Config.Image}}' "$container"
+done
+"${COMPOSE[@]}" ps
+info 'Update complete.'
+info 'Check the site in your browser, SMTP/SSO delivery, and the next scheduled backup.'
