@@ -272,7 +272,7 @@ export default function RichTextEditor({
   );
 
   useEffect(() => {
-    if (!editor) return;
+    if (!editor || editor.isDestroyed) return;
     if (disabled !== !editor.isEditable) {
       editor.setEditable(!disabled);
     }
@@ -289,7 +289,10 @@ export default function RichTextEditor({
   }, [disabled, editor]);
 
   useEffect(() => {
-    if (!editor) return;
+    // useEditor can replace its instance earlier in this effect cycle when
+    // dependencies change (for example, hydrating a saved slide's placeholder).
+    // Wait for the render with the replacement before reading or changing it.
+    if (!editor || editor.isDestroyed) return;
 
     const targetHtml = preparedValue || '';
     const propChanged = targetHtml !== lastPropHtmlRef.current;
