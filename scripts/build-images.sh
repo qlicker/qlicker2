@@ -8,7 +8,7 @@
 # Usage:
 #   ./scripts/build-images.sh                        # Build with default tag
 #   ./scripts/build-images.sh --tag v2.0.0           # Build with specific tag
-#   ./scripts/build-images.sh --tag v2.0.0.e8 --push    # Build and push
+#   ./scripts/build-images.sh --tag v2.0.0.e9 --push    # Build and push
 #   ./scripts/build-images.sh --registry ghcr.io/org # Use specific registry
 #
 # Options:
