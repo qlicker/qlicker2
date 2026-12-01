@@ -14,7 +14,7 @@ services:
   # MongoDB
   # ---------------------------------------------------------------------------
   mongo:
-    image: mongo:7.0.31
+    image: mongo:7.0.48
     restart: unless-stopped
     environment:
       - MONGO_INITDB_ROOT_USERNAME=${MONGO_INITDB_ROOT_USERNAME:?Set MONGO_INITDB_ROOT_USERNAME in .env}
@@ -41,7 +41,7 @@ services:
   # timezone. Set TZ in your deployment environment if the host timezone is not
   # already reflected in the container runtime.
   backup-manager:
-    image: mongo:7.0.31
+    image: mongo:7.0.48
     restart: unless-stopped
     depends_on:
       mongo:
@@ -62,7 +62,7 @@ services:
   # Redis — required for multi-instance WebSocket pub/sub
   # ---------------------------------------------------------------------------
   redis:
-    image: redis:7.4.8-alpine
+    image: redis:7.4.12-alpine
     restart: unless-stopped
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
@@ -83,7 +83,7 @@ services:
   # Qlicker API server (Fastify)
   # ---------------------------------------------------------------------------
   server:
-    image: ${SERVER_IMAGE:-qlicker/qlicker-server:latest}
+    image: ${SERVER_IMAGE:?Set SERVER_IMAGE to an explicit release tag in .env}
     restart: unless-stopped
     deploy:
       replicas: ${SERVER_REPLICAS:-2}
@@ -106,7 +106,7 @@ services:
       # The API is internal-only; trust forwarding metadata only from private
       # Docker-network peers (nginx/client), never from an arbitrary public peer.
       - TRUST_PROXY=${TRUST_PROXY:-loopback,linklocal,uniquelocal}
-      - APP_VERSION=${APP_VERSION:-latest}
+      - APP_VERSION=${APP_VERSION:-unknown}
       - DISABLE_RATE_LIMITS=${DISABLE_RATE_LIMITS:-false}
       - AI_BACKEND_ALLOW_PRIVATE_HOSTS=${AI_BACKEND_ALLOW_PRIVATE_HOSTS:-true}
       - AI_BACKEND_ALLOWED_PRIVATE_HOSTS=${AI_BACKEND_ALLOWED_PRIVATE_HOSTS:-}
@@ -125,7 +125,7 @@ services:
   # Only five read-only proc files; no Docker socket or privileged mode.
   # ---------------------------------------------------------------------------
   system-monitor:
-    image: ${SERVER_IMAGE:-qlicker/qlicker-server:latest}
+    image: ${SERVER_IMAGE:?Set SERVER_IMAGE to an explicit release tag in .env}
     command: ["node", "--max-old-space-size=64", "src/systemMonitor.js"]
     restart: unless-stopped
     environment:
@@ -166,7 +166,7 @@ services:
   # Qlicker Client (React SPA served by internal Nginx)
   # ---------------------------------------------------------------------------
   client:
-    image: ${CLIENT_IMAGE:-qlicker/qlicker-client:latest}
+    image: ${CLIENT_IMAGE:?Set CLIENT_IMAGE to an explicit release tag in .env}
     restart: unless-stopped
     environment:
       - API_PORT=${API_PORT:-3001}
@@ -183,7 +183,7 @@ services:
   # placeholder. A background watcher then reloads nginx whenever the
   # certificate changes, so certbot renewals are picked up automatically.
   nginx:
-    image: nginx:1.29.7-alpine
+    image: nginx:1.30.8-alpine
     restart: unless-stopped
     ports:
       - "80:80"
@@ -216,7 +216,7 @@ services:
   # Renewed certificates land in the shared certbot-conf volume, which nginx
   # reads directly (see the nginx service above) — no copy step is needed.
   certbot:
-    image: certbot/certbot:v5.4.0
+    image: certbot/certbot:v5.10.0
     restart: unless-stopped
     environment:
       - CERTBOT_AUTORENEW=${CERTBOT_AUTORENEW:-false}

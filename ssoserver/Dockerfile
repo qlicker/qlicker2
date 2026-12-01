@@ -1,6 +1,6 @@
-FROM php:8.3-apache
+FROM php:8.3.37-apache
 
-ARG SIMPLESAMLPHP_VERSION=2.4.9.3
+ARG SIMPLESAMLPHP_VERSION=2.4.13
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends curl git libicu-dev libxml2-dev unzip \
@@ -8,7 +8,7 @@ RUN apt-get update \
   && a2enmod rewrite \
   && rm -rf /var/lib/apt/lists/*
 
-COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+COPY --from=composer:2.11.3 /usr/bin/composer /usr/local/bin/composer
 
 # The trusted module installer must run during this root-owned image build to
 # place browser assets under public/assets (including SAML auto-submit scripts).
