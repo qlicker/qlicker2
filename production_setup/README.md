@@ -111,8 +111,8 @@ It will prompt for:
 | Setting | Description | Default |
 |---------|-------------|---------|
 | Domain | Your server's FQDN | `qlicker.example.com` |
-| Server/client image tags | Tags applied to existing image repositories | `latest` (or current `.env` values) |
-| App version label | Runtime release string baked into app images/UI | Repository `VERSION` when available, otherwise `latest`; may be overridden in `.env` |
+| Server/client image tags | Tags applied to existing image repositories | Current `.env` tags, otherwise repository `VERSION`; required if neither exists |
+| App version label | Runtime release string baked into app images/UI | Server release tag; may be overridden in `.env` |
 | TLS certificate path | Path to fullchain.pem | `./certs/fullchain.pem` |
 | TLS key path | Path to privkey.pem | `./certs/privkey.pem` |
 | Let's Encrypt auto-renew | Whether certs are Let's Encrypt-managed (renewed by certbot, served from the shared volume) | `false` (or current `.env` value) |
@@ -689,36 +689,59 @@ Run it from a checkout of the same Qlicker revision that matches the deployment.
 
 ### Standard Update
 
-Build and push the server/client images on your build machine, using the registry and tags configured by `SERVER_IMAGE` and `CLIENT_IMAGE` in production. For example, from the full source checkout:
+The usual workflow remains: build and push the server/client images on your workstation, then run `./update.sh --no-backup` on the production host. Only `production_setup/`, its existing `.env`, Bash, and Docker Compose v2 are needed there.
+
+On the build machine, from the full source checkout:
 
 ```bash
-./scripts/build-images.sh --registry ghcr.io/yourorg --tag latest --pull --no-cache --push
+# Uses the release tag in VERSION; optionally override with --tag YOUR_RELEASE.
+./scripts/build-images.sh --registry ghcr.io/yourorg --push
 ```
 
-On the production host, only `production_setup/`, its existing `.env`, Bash, and Docker with Compose v2 are needed. Run during a maintenance window:
+The helper prints the exact `SERVER_IMAGE`, `CLIENT_IMAGE`, and `APP_VERSION` values. Set those in production's `.env` before updating; the registry prefix must match your actual registry. Use a new release tag for each release so previous images remain available for rollback. The helper never creates or pushes `:latest`. The updater rejects `:latest` and untagged references before pulling or changing services; SHA-256 digest pins are also accepted. Production Compose requires explicit application image references rather than falling back to `latest`.
+
+On the production host:
 
 ```bash
 cd /path/to/production_setup
-./update.sh
+./update.sh --no-backup
 ```
 
-The script performs the complete update:
+This ordinary application update:
 
-1. Validates the Compose configuration, required services, running MongoDB, and Compose support for `--wait-timeout`.
-2. Pulls **all configured images**, including Redis, MongoDB, the backup manager, Nginx, and Certbot, before interrupting service. A failed pull aborts with the existing stack running.
-3. Stops public traffic, API replicas, client, monitor, backup scheduler, and certificate renewal. MongoDB and Redis remain available for the backup.
-4. Runs a manual MongoDB backup through the backup-manager image and its configured `/backups` mount. This supports custom `BACKUP_HOST_PATH` values without host MongoDB tools. A backup failure aborts and restarts the previously running services using their existing containers/images.
-5. Applies MongoDB/Redis image or configuration changes, retaining their volumes. Unchanged database containers are not forcibly recreated.
-6. Updates the API replicas, monitor, and client, then checks the internal health endpoint of **every API replica**, including Redis configuration, before reopening traffic.
-7. Starts and validates Nginx, resumes the backup manager and Certbot, and prints running image IDs and service status.
+1. Validates Compose, explicit image references, required services, a running MongoDB/public proxy, and support for `--wait-timeout`.
+2. Pulls only `server`, `system-monitor`, and `client` images. A failed pull leaves the existing application running.
+3. Updates the API replicas and monitor using `--no-deps`, then checks the health endpoint of **every API replica**, including Redis connectivity.
+4. Updates the client, validates both Nginx configurations, and gracefully reloads the client and public proxies to refresh backend container addresses.
+5. Prints running image IDs and service status.
 
-Expect an outage for the backup and service startup; this is not a zero-downtime rollout. The backup covers MongoDB, not uploaded files or external object storage. Keep your regular file/object backups. Afterward, check login, live updates, SMTP/SSO, and the next scheduled backup.
+It does **not** stop the stack or replace MongoDB, Redis, the public Nginx container, the backup manager, or Certbot. Infrastructure image/configuration changes are deferred until `--infrastructure` is explicitly selected. A warning before the pull explains that replacing application containers can briefly interrupt requests and reconnect WebSockets; Compose does not guarantee a zero-downtime rollout. See [Docker's explanation of container replacement and connections](https://docs.docker.com/compose/how-tos/networking/#update-containers-on-the-network).
 
-For ordinary application releases, building/pushing the configured tags and running `./update.sh` is sufficient. When a release changes infrastructure image pins or deployment scripts, first copy the updated deployment files into the **existing** production directory. Preserve `.env`, local Compose customizations, project name, secrets, certificates, and volumes. The script follows the local Compose pins; it does not download deployment files or choose new major versions automatically. If you publish a new application tag instead of reusing the configured tag, update `SERVER_IMAGE`, `CLIENT_IMAGE`, and `APP_VERSION` in `.env` first.
+Running `./update.sh` without flags performs the same application update, with an online MongoDB backup first through the **existing** backup-manager container. Application writes continue during this backup, so it is not a consistent snapshot across collections. Backup failure aborts before any application container replacement. Your usual `--no-backup` skips this step.
 
-`--timeout 300` increases the default readiness timeout of 180 seconds per stage/replica. `--no-backup` explicitly skips the pre-update backup. Unknown options and the obsolete `--build` option fail before changing anything. There is no automatic source-build fallback when pulling fails.
+### Infrastructure Updates (Explicit Maintenance)
 
-If replacement fails, the command exits nonzero and prints recovery guidance; it does not automatically downgrade databases or restore old data. Inspect `docker compose ps` and `docker compose logs --tail=100`, correct the error, and rerun the updater. Failures before API readiness leave public traffic stopped. Failures after the proxy starts may leave a partially updated, reachable stack; always use the exit status and inspect the reported stage. Keep existing volumes. Use your previous application image tags for an application rollback; database recovery requires a separate, deliberate restore procedure.
+Use this mode for security updates to Redis, MongoDB, the public Nginx image, Certbot, or infrastructure configuration. First copy the changed deployment files into the **existing** production directory, preserving `.env`, local Compose customizations, project name, secrets, certificates, and volumes. Publishing application images does not change infrastructure pins on the production host.
+
+Schedule a maintenance window and run:
+
+```bash
+./update.sh --infrastructure
+```
+
+The script warns of an outage, pulls all configured images before interrupting service, stops public traffic and application writers (including the backup scheduler), then takes a manual MongoDB backup through the backup-manager image and configured `/backups` mount. A stop/backup failure restarts only previously running services using their existing containers and aborts before replacement.
+
+It then applies MongoDB/Redis changes while retaining volumes, updates/checks every API replica, updates the client, starts/validates Nginx, and resumes scheduled backups and certificate renewal. Unchanged database containers are not forcibly recreated. Expect an outage for the backup and service startup. `--infrastructure --no-backup` skips the backup but still performs the maintenance stop.
+
+The backup covers MongoDB, not uploads or external object storage; keep the usual file/object backups. This mode assumes existing database authentication is already configured. Credential migrations and major database upgrades require their own procedures.
+
+### Options and Recovery
+
+`--timeout 300` increases the default readiness timeout of 180 seconds per stage/replica. Unknown options and the obsolete `--build` option fail before changing anything; build/push on the workstation. There is no source-build fallback when a pull fails. The updater uses locally installed Compose pins; it does not download deployment files or choose new versions automatically.
+
+If replacement fails, the command exits nonzero and prints recovery guidance. Inspect `docker compose ps` and `docker compose logs --tail=100`, correct the error, and rerun **the same mode**. Ordinary failures can leave some application containers updated, with infrastructure untouched. Infrastructure-mode failures before API readiness leave public traffic stopped; later failures may leave a reachable but incomplete deployment. There is no automatic database downgrade or restore. Keep volumes intact. For an application rollback, set the previous application image tags in `.env` and rerun the ordinary update; database recovery requires a separate, deliberate restore procedure.
+
+After either mode, check login, live updates, SMTP/SSO, and the next scheduled backup.
 
 ### Enabling MongoDB and Redis Authentication on an Existing Live Deployment
 
@@ -765,7 +788,7 @@ If the migration is interrupted, use the saved `.env` / `docker-compose.yml` sna
 
 ### Rebuild Published Images
 
-Run `scripts/build-images.sh --pull --no-cache --push` in the full source checkout on your build machine, with the registry/tag arguments shown above. Then run `./update.sh` in production. The production Compose file contains prebuilt image references and cannot rebuild application source by itself.
+Run `scripts/build-images.sh --pull --no-cache --push` in the full source checkout on your build machine, with the registry/tag arguments shown above. Then run `./update.sh --no-backup` for an application update, or `./update.sh --infrastructure` to apply infrastructure pins during maintenance. The production Compose file contains prebuilt image references and cannot rebuild application source by itself.
 
 ### Skip Pre-Update Backup
 
@@ -790,16 +813,16 @@ From the repository root (where you have the source code):
 
 The client build installs dependencies from `client/package-lock.json` inside the image. `client/.dockerignore` excludes host `node_modules`, build output, local environment files, and test artifacts. Keep this file in source checkouts used for builds: copying host dependencies over the container installation can mix incompatible bundler versions or native binaries and fail during `npm run build` (for example, `chunk.trackExternalMemory is not a function`). After updating the ignore file, rerun the same build command; clearing Docker's cache or deleting local dependencies is unnecessary.
 
-`production_setup/docker-compose.yml` already uses pre-built images. You can override the default tags in `.env` and set the runtime release label:
+`production_setup/docker-compose.yml` already uses pre-built images. Set the required release image references in `.env` and the runtime release label:
 
 ```env
 SERVER_IMAGE=ghcr.io/yourorg/qlicker-server:v2.0.0
 CLIENT_IMAGE=ghcr.io/yourorg/qlicker-client:v2.0.0
-APP_VERSION=vX.Y.Z
+APP_VERSION=v2.0.0
 ENABLE_API_DOCS=false
 ```
 
-For a security rebuild, publish the images, use the new image tags in `.env`, and run `./update.sh` from `production_setup/`. It pulls the images and replaces the API replicas, system monitor, and client as needed. `--no-cache` alone does not refresh mutable base-image tags; use `--pull` too.
+For a security rebuild, publish the images, use the new image tags in `.env`, and run `./update.sh --no-backup` from `production_setup/`. It pulls the images and replaces the API replicas, system monitor, and client as needed. `--no-cache` alone does not refresh mutable base-image tags; use `--pull` too.
 
 Verify the deployed containers after replacement, including every API replica:
 
@@ -819,10 +842,10 @@ The production stack pins Redis **7.4.12-alpine**, MongoDB and the backup manage
 
 Redis 7.4.8 is affected by authenticated potential remote-code-execution flaws, including CVE-2026-23479 and CVE-2026-25243 ([Redis advisory](https://redis.io/blog/security-advisory-cve202623479-cve202625243-cve-2026-25588-cve202625589-cve-2026-23631/)). The 7.4.12 pin also includes subsequent fixes in [7.4.11](https://github.com/redis/redis/releases/tag/7.4.11) and [7.4.12](https://github.com/redis/redis/releases/tag/7.4.12). MongoDB [7.0.48](https://www.mongodb.com/docs/manual/release-notes/7.0/) and the current [Nginx stable release](https://nginx.org/en/security_advisories.html) include further security fixes. Authentication and private networking remain required.
 
-Copy the updated `update.sh` and merge the Compose image pins onto the deployment host, preserving local configuration. Build and push the application images as described above, then run:
+Copy the updated `update.sh` and merge the Compose image pins onto the deployment host, preserving local configuration. Build and push the application images as described above, then run during a maintenance window:
 
 ```bash
-./update.sh
+./update.sh --infrastructure
 ```
 
 This performs the backup, infrastructure replacement, application update, and readiness checks. No separate database restart or `enable-db-auth.sh` migration is required. Retain existing database volumes and verify the running versions afterward:
@@ -880,9 +903,9 @@ production_setup/
 | `TLS_KEY_PATH` | Yes | `./certs/privkey.pem` | Operator-provided TLS private key path |
 | `CERTBOT_AUTORENEW` | No | `false` | If `true`, certbot renews Let's Encrypt certificates and nginx serves them directly from the shared volume |
 | `TLS_RELOAD_CHECK_SECONDS` | No | `60` | How often nginx checks for a changed certificate and reloads |
-| `SERVER_IMAGE` | No | `qlicker/qlicker-server:latest` | API server image reference |
-| `CLIENT_IMAGE` | No | `qlicker/qlicker-client:latest` | Client image reference |
-| `APP_VERSION` | No | repository `VERSION` during setup, otherwise `latest` | Release label baked into the application UI |
+| `SERVER_IMAGE` | Yes | — | API server image with explicit release tag or digest |
+| `CLIENT_IMAGE` | Yes | — | Client image with explicit release tag or digest |
+| `APP_VERSION` | No | server release tag during setup, otherwise `unknown` | Release label baked into the application UI |
 | `SERVER_REPLICAS` | No | `2` | Number of API server replicas |
 | `JWT_SECRET` | Yes | — | JWT signing secret (32-byte hex) |
 | `JWT_REFRESH_SECRET` | Yes | — | JWT refresh token secret (32-byte hex) |

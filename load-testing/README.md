@@ -646,3 +646,5 @@ Different metrics point to different bottlenecks:
   deployment is likely under-provisioned. On smaller Docker hosts, lower
   `MONGO_WIREDTIGER_CACHE_SIZE_GB` and keep `MONGO_MAX_POOL_SIZE` conservative
   so MongoDB is not pushed into an unhealthy state during live-session bursts.
+
+The Docker runner defaults to the versioned `grafana/k6:1.8.2` image. If overriding `K6_IMAGE`, use an explicit version tag or digest so comparison runs use a known k6 version.

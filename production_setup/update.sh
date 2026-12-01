@@ -5,6 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKIP_BACKUP=false
+UPDATE_INFRASTRUCTURE=false
 WAIT_TIMEOUT=180
 MAINTENANCE_STARTED=false
 REPLACEMENT_STARTED=false
@@ -12,22 +13,28 @@ PREVIOUSLY_RUNNING=()
 
 info()  { printf '[INFO]  %s\n' "$*"; }
 error() { printf '[ERROR] %s\n' "$*" >&2; }
+warn() { printf '[WARN]  %s\n' "$*" >&2; }
 usage() {
   cat <<'EOF'
-Usage: ./update.sh [--no-backup] [--timeout SECONDS]
-  Pull all configured images, stop application writes, back up MongoDB,
-  update the stack, and check every API replica before reopening traffic.
-  --no-backup       Explicitly skip the pre-update database backup
-  --timeout N      Readiness timeout per stage/replica (default: 180 seconds)
+Usage: ./update.sh [--no-backup] [--infrastructure] [--timeout SECONDS]
+  By default, pull/update only the server, monitor, and client, check API
+  readiness, and gracefully reload proxies. No maintenance stop is performed.
+  --no-backup       Skip the pre-update database backup (usual app update)
+  --infrastructure  Update the whole stack with a maintenance stop/outage
+  --timeout N       Readiness timeout per stage/replica (default: 180 seconds)
 
-Run during a maintenance window. Existing volumes and .env are preserved.
-Build/push application images elsewhere; this script needs only production_setup/.
+Ordinary updates can briefly interrupt requests and reconnect WebSockets when
+application containers are replaced; Compose does not guarantee zero downtime.
+Without --no-backup, an ordinary update backs up the live database. Use
+--infrastructure in a maintenance window for a backup with app writers stopped.
+Existing volumes and .env are preserved. Only production_setup/ is needed.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-backup) SKIP_BACKUP=true ;;
+    --infrastructure) UPDATE_INFRASTRUCTURE=true ;;
     --timeout)
       shift
       if [[ ! "${1:-}" =~ ^[1-9][0-9]*$ ]]; then
@@ -66,8 +73,11 @@ on_exit() {
       fi
     else
       error 'Update failed after replacement started; no automatic database downgrade was attempted.'
-      error 'Inspect docker compose ps and docker compose logs --tail=100. Fix the error and rerun ./update.sh; do not remove database volumes.'
+      error 'Inspect docker compose ps and docker compose logs --tail=100. Fix the error and rerun ./update.sh --infrastructure; do not remove database volumes.'
     fi
+  elif [ "$status" -ne 0 ] && [ "$REPLACEMENT_STARTED" = true ]; then
+    error 'Application update failed. Infrastructure was not replaced; some application containers may already be updated.'
+    error 'Inspect docker compose ps and logs, correct the failure, and rerun the same update command.'
   fi
   exit "$status"
 }
@@ -76,6 +86,24 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 "${COMPOSE[@]}" config -q
+# Check resolved references, including environment overrides and registry ports.
+# A digest pins content more tightly than a tag and is accepted as well.
+images=$("${COMPOSE[@]}" config --images)
+while IFS= read -r image; do
+  [ -n "$image" ] || continue
+  reference="${image%@*}"
+  image_name="${reference##*/}"
+  image_tag="${image_name##*:}"
+  if [[ "$image_name" == *:* ]] && [ -n "$image_tag" ] && [ "${image_tag,,}" != latest ]; then
+    continue
+  fi
+  if [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]] && [ "${image_tag,,}" != latest ]; then
+    continue
+  fi
+  error "Image must have an explicit non-latest tag or SHA-256 digest: $image"
+  error 'Set SERVER_IMAGE and CLIENT_IMAGE in .env to the release you built and pushed; review infrastructure image pins in docker-compose.yml.'
+  exit 1
+done <<< "$images"
 up_help=$("${COMPOSE[@]}" up --help)
 if [[ "$up_help" != *'--wait-timeout'* ]]; then
   error 'Docker Compose v2 with up --wait and --wait-timeout is required. Upgrade Compose before updating.'
@@ -94,44 +122,58 @@ if [ -z "$mongo_container" ]; then
   exit 1
 fi
 
-info 'Pulling all configured application and infrastructure images before interrupting service.'
-"${COMPOSE[@]}" config --images
-# No source-build fallback: a failed registry pull must leave the running stack alone.
-"${COMPOSE[@]}" pull
+if [ "$UPDATE_INFRASTRUCTURE" = true ]; then
+  warn 'INFRASTRUCTURE UPDATE: public traffic and application writes will be stopped for backup and service replacement. Expect an outage.'
+  info 'Pulling all configured images before interrupting service.'
+  "${COMPOSE[@]}" pull
 
-running_services=$("${COMPOSE[@]}" ps --services --status running)
-# Stop public traffic and writers, including the backup scheduler. Leave the
-# current MongoDB and Redis containers running until the backup has succeeded.
-for service in nginx certbot server client system-monitor backup-manager; do
-  if [[ $'\n'"$running_services"$'\n' == *$'\n'"$service"$'\n'* ]]; then
-    PREVIOUSLY_RUNNING+=("$service")
+  running_services=$("${COMPOSE[@]}" ps --services --status running)
+  for service in nginx certbot server client system-monitor backup-manager; do
+    if [[ $'\n'"$running_services"$'\n' == *$'\n'"$service"$'\n'* ]]; then
+      PREVIOUSLY_RUNNING+=("$service")
+    fi
+  done
+  info 'Beginning maintenance: stopping application traffic and writes.'
+  MAINTENANCE_STARTED=true
+  if [ "${#PREVIOUSLY_RUNNING[@]}" -gt 0 ]; then
+    "${COMPOSE[@]}" stop "${PREVIOUSLY_RUNNING[@]}"
   fi
-done
-info 'Beginning maintenance: stopping application traffic and writes.'
-MAINTENANCE_STARTED=true
-if [ "${#PREVIOUSLY_RUNNING[@]}" -gt 0 ]; then
-  "${COMPOSE[@]}" stop "${PREVIOUSLY_RUNNING[@]}"
+else
+  info 'APPLICATION UPDATE: only server, system-monitor, and client images will be pulled and applied.'
+  warn 'Application container replacement can briefly interrupt requests and reconnect WebSockets. No maintenance stop or infrastructure replacement will be performed.'
+  info 'Infrastructure image/configuration changes are deferred; use --infrastructure during a maintenance window to apply them.'
+  if [ -z "$("${COMPOSE[@]}" ps -q nginx)" ]; then
+    error 'The existing public proxy is not running. Start/fix it before an ordinary application update.'
+    exit 1
+  fi
+  "${COMPOSE[@]}" pull server system-monitor client
 fi
 
 if [ "$SKIP_BACKUP" = false ]; then
-  info 'Creating a manual database backup using the backup-manager image and configured /backups mount.'
-  # This also handles a custom BACKUP_HOST_PATH without host Node, Mongo tools,
-  # or assumptions about the host-side backup directory. Never start dependencies
-  # here: MongoDB must remain on its current image until the backup completes.
-  "${COMPOSE[@]}" run --rm --no-deps -T --pull never \
-    -e BACKUP_RUNTIME=container --entrypoint /bin/sh \
-    backup-manager /scripts/backup.sh --label manual
+  if [ "$UPDATE_INFRASTRUCTURE" = true ]; then
+    info 'Creating a database backup with application writers stopped.'
+    "${COMPOSE[@]}" run --rm --no-deps -T --pull never \
+      -e BACKUP_RUNTIME=container --entrypoint /bin/sh \
+      backup-manager /scripts/backup.sh --label manual
+  else
+    warn 'Backing up the live database; concurrent application writes are not paused. Use --infrastructure for a maintenance backup.'
+    # Use the existing backup container, image, credentials, and mount. A new
+    # backup-manager image pin must not be applied by an ordinary app update.
+    "${COMPOSE[@]}" exec -T backup-manager /bin/sh /scripts/backup.sh --label manual
+  fi
   info 'Backup completed successfully.'
 else
   info 'Pre-update database backup explicitly skipped (--no-backup).'
 fi
 
 REPLACEMENT_STARTED=true
-info 'Applying MongoDB and Redis image/configuration changes; retaining existing volumes.'
-"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" mongo redis
+if [ "$UPDATE_INFRASTRUCTURE" = true ]; then
+  info 'Applying MongoDB and Redis image/configuration changes; retaining existing volumes.'
+  "${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" mongo redis
+fi
 
-info 'Updating all API replicas, the system monitor, and client.'
-"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" server system-monitor client
+info 'Updating API replicas and the system monitor.'
+"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" server system-monitor
 
 # Compose can only check the running state of API services without a configured
 # healthcheck. Probe each replica directly and retry while it finishes startup.
@@ -160,7 +202,7 @@ JS
 )
 api_containers=$("${COMPOSE[@]}" ps -q server)
 if [ -z "$api_containers" ]; then
-  error 'No API replicas are running. Public traffic remains stopped.'
+  error 'No API replicas are running.'
   exit 1
 fi
 for container in $api_containers; do
@@ -168,11 +210,25 @@ for container in $api_containers; do
   docker exec -e "UPDATE_HEALTH_TIMEOUT=$WAIT_TIMEOUT" "$container" node --input-type=module -e "$API_HEALTH_CHECK"
 done
 
-info 'Starting the public proxy after all API replicas are ready.'
-"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" nginx
-"${COMPOSE[@]}" exec -T nginx nginx -t
-info 'Resuming scheduled backups and certificate renewal.'
-"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" backup-manager certbot
+info 'Updating the client after API readiness checks.'
+"${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" client
+
+if [ "$UPDATE_INFRASTRUCTURE" = true ]; then
+  info 'Starting the public proxy after all API replicas are ready.'
+  "${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" nginx
+  "${COMPOSE[@]}" exec -T nginx nginx -t
+  info 'Resuming scheduled backups and certificate renewal.'
+  "${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT" backup-manager certbot
+else
+  # Both proxies resolve service names when loading configuration. Refresh
+  # addresses after container replacement even if the proxy images are unchanged.
+  # Validate first, then gracefully reload; do not recreate the public proxy.
+  info 'Gracefully reloading proxies to refresh application container addresses.'
+  "${COMPOSE[@]}" exec -T client nginx -t
+  "${COMPOSE[@]}" exec -T client nginx -s reload
+  "${COMPOSE[@]}" exec -T nginx nginx -t
+  "${COMPOSE[@]}" exec -T nginx nginx -s reload
+fi
 
 info 'Running container images:'
 containers=$("${COMPOSE[@]}" ps -q)

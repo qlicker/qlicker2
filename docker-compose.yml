@@ -16,10 +16,11 @@ services:
     restart: unless-stopped
 
   server:
+    image: ${COMPOSE_PROJECT_NAME:-qlicker2}-server:${APP_VERSION:-dev}
     build:
       context: ./server
       args:
-        APP_VERSION: ${APP_VERSION:-latest}
+        APP_VERSION: ${APP_VERSION:-dev}
     ports:
       - "${API_PORT:?Set API_PORT in .env}:${API_PORT:?Set API_PORT in .env}"
     environment:
@@ -39,7 +40,7 @@ services:
       - NODE_ENV=${NODE_ENV:-production}
       # The development stack proxies API traffic over Docker's private bridge.
       - TRUST_PROXY=${TRUST_PROXY:-loopback,linklocal,uniquelocal}
-      - APP_VERSION=${APP_VERSION:-latest}
+      - APP_VERSION=${APP_VERSION:-dev}
       - DISABLE_RATE_LIMITS=${DISABLE_RATE_LIMITS:-false}
       - AI_BACKEND_ALLOW_PRIVATE_HOSTS=${AI_BACKEND_ALLOW_PRIVATE_HOSTS:-true}
       - AI_BACKEND_ALLOWED_PRIVATE_HOSTS=${AI_BACKEND_ALLOWED_PRIVATE_HOSTS:-localhost,127.0.0.1,::1,host.docker.internal}
@@ -54,10 +55,11 @@ services:
 
   # One Linux-host collector per deployment, independent of API replicas.
   system-monitor:
+    image: ${COMPOSE_PROJECT_NAME:-qlicker2}-system-monitor:${APP_VERSION:-dev}
     build:
       context: ./server
       args:
-        APP_VERSION: ${APP_VERSION:-latest}
+        APP_VERSION: ${APP_VERSION:-dev}
     command: ["node", "--max-old-space-size=64", "src/systemMonitor.js"]
     environment:
       - MONGO_URI=mongodb://mongo:${MONGO_PORT:?Set MONGO_PORT in .env}/qlicker
@@ -93,10 +95,11 @@ services:
     restart: unless-stopped
 
   client:
+    image: ${COMPOSE_PROJECT_NAME:-qlicker2}-client:${APP_VERSION:-dev}
     build:
       context: ./client
       args:
-        APP_VERSION: ${APP_VERSION:-latest}
+        APP_VERSION: ${APP_VERSION:-dev}
     ports:
       - "${APP_PORT:?Set APP_PORT in .env}:80"
     environment:

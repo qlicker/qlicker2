@@ -59,7 +59,7 @@ if (args[0] === 'exec') {
   if (action === 'config') {
     if (rest.includes('-q')) { if (scenario.fail === 'config') fail(); }
     else if (rest.includes('--services')) console.log(scenario.services.join('\\n'));
-    else if (rest.includes('--images')) console.log('registry.example/qlicker:published\\nredis:patched');
+    else if (rest.includes('--images')) console.log((scenario.images || ['registry.example/qlicker:v2.0.0', 'redis:7.4.12-alpine']).join('\\n'));
     else throw new Error('Unexpected config command');
   } else if (action === 'up' && rest.includes('--help')) {
     console.log(scenario.oldCompose ? '--detach' : '--wait --wait-timeout');
@@ -67,6 +67,7 @@ if (args[0] === 'exec') {
     if (rest.includes('--services')) console.log(scenario.running.join('\\n'));
     else if (rest.at(-1) === 'mongo') console.log(scenario.noMongo ? '' : 'existing-mongo');
     else if (rest.at(-1) === 'server') console.log(scenario.replicas.join('\\n'));
+    else if (rest.at(-1) === 'nginx') console.log(scenario.noProxy ? '' : 'existing-nginx');
     else if (rest.includes('-q')) console.log('api-one\\napi-two\\nexisting-mongo');
   } else if (action === 'pull') {
     if (scenario.fail === 'pull') fail();
@@ -78,11 +79,13 @@ if (args[0] === 'exec') {
     if (scenario.fail === 'backup') fail();
   } else if (action === 'up') {
     if (scenario.fail === 'databases' && rest.at(-1) === 'redis') fail();
-    if (scenario.fail === 'applications' && rest.at(-1) === 'client') fail();
+    if (scenario.fail === 'applications' && rest.at(-1) === 'system-monitor') fail();
     if (scenario.fail === 'proxy' && rest.at(-1) === 'nginx') fail();
     if (scenario.fail === 'background' && rest.at(-1) === 'certbot') fail();
   } else if (action === 'exec') {
-    if (scenario.fail === 'nginx-config') fail();
+    if (scenario.fail === 'backup' && rest.includes('backup-manager')) fail();
+    if (scenario.fail === 'nginx-config' && rest.includes('nginx')) fail();
+    if (scenario.fail === 'reload' && rest.includes('reload')) fail();
   } else throw new Error('Unexpected command: ' + command.join(' '));
 } else throw new Error('Unexpected Docker invocation: ' + args.join(' '));
 `, { mode: 0o755 });
@@ -104,9 +107,9 @@ if (args[0] === 'exec') {
 
 const updates = result => result.commands.filter(command => command[0] === 'up' && !command.includes('--help'));
 
-test('published-image update works from production_setup alone and checks every replica before traffic resumes', async t => {
+test('infrastructure update works from production_setup alone and checks every replica before traffic resumes', async t => {
   const f = await fixture(t);
-  const result = await f.run(['--timeout', '42']);
+  const result = await f.run(['--infrastructure', '--timeout', '42']);
   assert.equal(result.code, 0, result.output);
   for (const call of result.calls.filter(call => call[0] === 'compose')) {
     assert.deepEqual(call.slice(0, 7), ['compose', '--project-directory', f.production, '--env-file', path.join(f.production, '.env'), '-f', path.join(f.production, 'docker-compose.yml')]);
@@ -122,7 +125,7 @@ test('published-image update works from production_setup alone and checks every 
   ]);
   const changed = updates(result);
   assert.deepEqual(changed.map(command => command.slice(command.indexOf('42') + 1)), [
-    ['mongo', 'redis'], ['server', 'system-monitor', 'client'], ['nginx'], ['backup-manager', 'certbot'],
+    ['mongo', 'redis'], ['server', 'system-monitor'], ['client'], ['nginx'], ['backup-manager', 'certbot'],
   ]);
   for (const command of changed) {
     assert.ok(command.includes('--no-deps'));
@@ -142,7 +145,7 @@ test('published-image update works from production_setup alone and checks every 
 
 for (const scenario of [{ fail: 'config' }, { oldCompose: true }, { noMongo: true }, { fail: 'pull' }, { services: services.filter(service => service !== 'backup-manager') }]) {
   test(`preflight/pull failure leaves production untouched: ${JSON.stringify(scenario)}`, async t => {
-    const result = await (await fixture(t, scenario)).run();
+    const result = await (await fixture(t, scenario)).run(['--infrastructure']);
     assert.notEqual(result.code, 0);
     assert.ok(!result.commands.some(command => ['stop', 'start', 'run'].includes(command[0])));
     assert.equal(updates(result).length, 0);
@@ -153,7 +156,7 @@ for (const scenario of [{ fail: 'config' }, { oldCompose: true }, { noMongo: tru
 for (const failure of ['stop', 'backup']) {
   test(`${failure} failure resumes only previously running services without replacing containers`, async t => {
     const running = services.filter(service => service !== 'certbot' && service !== 'system-monitor');
-    const result = await (await fixture(t, { fail: failure, running })).run();
+    const result = await (await fixture(t, { fail: failure, running })).run(['--infrastructure']);
     assert.equal(result.code, 17, result.output);
     assert.deepEqual(result.commands.find(command => command[0] === 'start'), ['start', ...writers.filter(service => running.includes(service))]);
     assert.equal(updates(result).length, 0);
@@ -162,14 +165,14 @@ for (const failure of ['stop', 'backup']) {
 }
 
 test('backup failure stays a failure when restarting old services also fails', async t => {
-  const result = await (await fixture(t, { fail: 'backup', failRecovery: true })).run();
+  const result = await (await fixture(t, { fail: 'backup', failRecovery: true })).run(['--infrastructure']);
   assert.equal(result.code, 17);
   assert.match(result.output, /Could not restart all previous services/);
 });
 
 for (const scenario of [{ fail: 'databases' }, { fail: 'applications' }, { failReplica: 'api-two' }, { replicas: [] }]) {
   test(`failure before proxy readiness leaves traffic stopped and does not downgrade databases: ${JSON.stringify(scenario)}`, async t => {
-    const result = await (await fixture(t, scenario)).run();
+    const result = await (await fixture(t, scenario)).run(['--infrastructure']);
     assert.notEqual(result.code, 0);
     assert.ok(!updates(result).some(command => command.at(-1) === 'nginx'));
     assert.ok(!result.commands.some(command => ['start', 'down', 'rm'].includes(command[0])));
@@ -180,18 +183,18 @@ for (const scenario of [{ fail: 'databases' }, { fail: 'applications' }, { failR
 
 for (const fail of ['proxy', 'nginx-config', 'background']) {
   test(`${fail} failure is reported as a failed update`, async t => {
-    const result = await (await fixture(t, { fail })).run();
+    const result = await (await fixture(t, { fail })).run(['--infrastructure']);
     assert.equal(result.code, 17);
     assert.doesNotMatch(result.output, /Update complete/);
   });
 }
 
-test('--no-backup is an explicit opt-out but still stops writers and updates infrastructure', async t => {
-  const result = await (await fixture(t)).run(['--no-backup']);
+test('--infrastructure --no-backup is an explicit opt-out but still stops writers and updates infrastructure', async t => {
+  const result = await (await fixture(t)).run(['--infrastructure', '--no-backup']);
   assert.equal(result.code, 0, result.output);
   assert.ok(!result.commands.some(command => command[0] === 'run'));
   assert.ok(result.commands.some(command => command[0] === 'stop'));
-  assert.equal(updates(result).length, 4);
+  assert.equal(updates(result).length, 5);
 });
 
 for (const args of [['--build'], ['--unknown'], ['--timeout'], ['--timeout', '0'], ['--timeout', '-1'], ['--timeout', 'abc']]) {
@@ -214,13 +217,13 @@ test('help works without a configured deployment', async t => {
 test('missing .env cannot start or change a deployment', async t => {
   const f = await fixture(t);
   await fs.unlink(path.join(f.production, '.env'));
-  const result = await f.run();
+  const result = await f.run(['--infrastructure']);
   assert.equal(result.code, 1);
   assert.equal(result.calls.length, 0);
 });
 
 test('the in-container probe retries HTTP failures and rejects missing Redis readiness', async t => {
-  const result = await (await fixture(t)).run();
+  const result = await (await fixture(t)).run(['--infrastructure']);
   const script = result.calls.find(call => call[0] === 'exec').at(-1);
   let requests = 0;
   let rejectRedis = false;
@@ -242,4 +245,72 @@ test('the in-container probe retries HTTP failures and rejects missing Redis rea
   const failed = await probe(1);
   assert.equal(failed.code, 1);
   assert.match(failed.output, /API readiness failed/);
+});
+
+
+test('usual --no-backup update only pulls and applies application images without a maintenance stop', async t => {
+  const result = await (await fixture(t)).run(['--no-backup']);
+  assert.equal(result.code, 0, result.output);
+  assert.deepEqual(result.commands.find(c => c[0] === 'pull'), ['pull', 'server', 'system-monitor', 'client']);
+  assert.deepEqual(updates(result).map(c => c.slice(c.indexOf('180') + 1)), [['server', 'system-monitor'], ['client']]);
+  assert.ok(updates(result).every(c => c.includes('--no-deps') && c.includes('never')));
+  assert.ok(!result.commands.some(c => ['stop', 'start', 'run', 'restart', 'down'].includes(c[0])));
+  const execs = result.commands.filter(c => c[0] === 'exec');
+  assert.deepEqual(execs, [
+    ['exec', '-T', 'client', 'nginx', '-t'], ['exec', '-T', 'client', 'nginx', '-s', 'reload'],
+    ['exec', '-T', 'nginx', 'nginx', '-t'], ['exec', '-T', 'nginx', 'nginx', '-s', 'reload'],
+  ]);
+  const probes = result.calls.filter(c => c[0] === 'exec');
+  assert.deepEqual(probes.map(c => c[3]), ['api-one', 'api-two']);
+  const clientUpdate = result.calls.findIndex(c => c.includes('up') && c.at(-1) === 'client');
+  assert.ok(result.calls.indexOf(probes.at(-1)) < clientUpdate);
+  assert.match(result.output, /briefly interrupt requests/);
+  assert.match(result.output, /Infrastructure image\/configuration changes are deferred/);
+});
+
+test('ordinary default takes an online backup using the existing backup container without stopping writers', async t => {
+  const result = await (await fixture(t)).run([]);
+  assert.equal(result.code, 0, result.output);
+  const backupIndex = result.commands.findIndex(c => c[0] === 'exec' && c.includes('backup-manager'));
+  assert.deepEqual(result.commands[backupIndex], ['exec', '-T', 'backup-manager', '/bin/sh', '/scripts/backup.sh', '--label', 'manual']);
+  assert.ok(backupIndex < result.commands.findIndex(c => c[0] === 'up' && !c.includes('--help')));
+  assert.ok(!result.commands.some(c => ['run', 'stop', 'start'].includes(c[0])));
+  assert.match(result.output, /concurrent application writes are not paused/);
+});
+
+for (const scenario of [{ fail: 'pull' }, { noProxy: true }, { fail: 'backup' }]) {
+  test(`ordinary pre-update failure leaves existing services running: ${JSON.stringify(scenario)}`, async t => {
+    const result = await (await fixture(t, scenario)).run([]);
+    assert.notEqual(result.code, 0);
+    assert.equal(updates(result).length, 0);
+    assert.ok(!result.commands.some(c => ['stop', 'start', 'run'].includes(c[0])));
+    assert.doesNotMatch(result.output, /Update complete/);
+  });
+}
+
+for (const scenario of [{ fail: 'applications' }, { failReplica: 'api-two' }, { fail: 'reload' }]) {
+  test(`ordinary application/readiness/reload failure never replaces infrastructure: ${JSON.stringify(scenario)}`, async t => {
+    const result = await (await fixture(t, scenario)).run(['--no-backup']);
+    assert.notEqual(result.code, 0);
+    assert.ok(!result.commands.some(c => ['stop', 'start', 'run'].includes(c[0])));
+    assert.ok(!updates(result).some(c => c.some(a => ['mongo', 'redis', 'nginx', 'backup-manager', 'certbot'].includes(a))));
+    assert.match(result.output, /Infrastructure was not replaced/);
+    assert.doesNotMatch(result.output, /Update complete/);
+  });
+}
+
+for (const image of ['redis', 'registry.example:5000/qlicker', 'redis:latest', 'redis:LATEST']) {
+  test(`rejects unpinned image before pulling or modifying services: ${image}`, async t => {
+    const f = await fixture(t, { images: [image] });
+    const result = await f.run(['--no-backup']);
+    assert.notEqual(result.code, 0);
+    assert.match(result.output, /explicit non-latest tag/);
+    assert.ok(result.commands.every(command => command[0] === 'config'));
+  });
+}
+
+test('accepts explicit tags with registry ports and digest pins', async t => {
+  const f = await fixture(t, { images: ['registry.example:5000/qlicker:v2.0.0', `redis@sha256:${'a'.repeat(64)}`] });
+  const result = await f.run(['--no-backup']);
+  assert.equal(result.code, 0, result.output);
 });
