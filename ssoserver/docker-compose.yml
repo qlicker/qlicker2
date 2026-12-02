@@ -1,5 +1,6 @@
 services:
   idp:
+    image: qlicker-saml-test-idp:2.4.13
     build:
       context: .
       dockerfile: Dockerfile

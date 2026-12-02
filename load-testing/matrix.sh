@@ -46,8 +46,8 @@ if [[ "$revision" != unknown ]] && ! git -C "$SCRIPT_DIR" diff --quiet HEAD -- .
   revision="${revision}-modified"
 fi
 echo "[INFO] Load-test checkout: $revision; host logical CPUs: $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo unknown)"
-echo "[INFO] Configured k6 image: ${K6_IMAGE:-grafana/k6:latest}"
-echo "[INFO] Cached k6 image ID: $(docker image inspect --format '{{.Id}}' "${K6_IMAGE:-grafana/k6:latest}" 2>/dev/null || echo unavailable-before-run)"
+echo "[INFO] Configured k6 image: ${K6_IMAGE:-grafana/k6:1.8.2}"
+echo "[INFO] Cached k6 image ID: $(docker image inspect --format '{{.Id}}' "${K6_IMAGE:-grafana/k6:1.8.2}" 2>/dev/null || echo unavailable-before-run)"
 
 # Inspect only explicitly selected fields; never dump container environments.
 snapshot_stack() {

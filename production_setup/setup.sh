@@ -470,23 +470,37 @@ echo ""
 echo "--- Container Images ---"
 echo "  Enter image tags to use for server/client containers."
 echo "  Existing image repositories (including custom registries) are preserved."
-DEFAULT_SERVER_IMAGE="${SERVER_IMAGE:-qlicker/qlicker-server:latest}"
-DEFAULT_CLIENT_IMAGE="${CLIENT_IMAGE:-qlicker/qlicker-client:latest}"
-SERVER_IMAGE_REPO="$(extract_image_repo "$DEFAULT_SERVER_IMAGE" "qlicker/qlicker-server")"
-CLIENT_IMAGE_REPO="$(extract_image_repo "$DEFAULT_CLIENT_IMAGE" "qlicker/qlicker-client")"
-DEFAULT_SERVER_IMAGE_TAG="$(extract_image_tag "$DEFAULT_SERVER_IMAGE" "latest")"
-DEFAULT_CLIENT_IMAGE_TAG="$(extract_image_tag "$DEFAULT_CLIENT_IMAGE" "latest")"
-read -r -p "Server image tag [$DEFAULT_SERVER_IMAGE_TAG]: " SERVER_IMAGE_TAG_INPUT
-SERVER_IMAGE_TAG="${SERVER_IMAGE_TAG_INPUT:-$DEFAULT_SERVER_IMAGE_TAG}"
-read -r -p "Client image tag [$DEFAULT_CLIENT_IMAGE_TAG]: " CLIENT_IMAGE_TAG_INPUT
-CLIENT_IMAGE_TAG="${CLIENT_IMAGE_TAG_INPUT:-$DEFAULT_CLIENT_IMAGE_TAG}"
-SERVER_IMAGE="${SERVER_IMAGE_REPO}:${SERVER_IMAGE_TAG}"
-CLIENT_IMAGE="${CLIENT_IMAGE_REPO}:${CLIENT_IMAGE_TAG}"
 VERSION_FILE_VALUE=""
 if [ -f "$PROJECT_ROOT/VERSION" ]; then
   VERSION_FILE_VALUE="$(head -n 1 "$PROJECT_ROOT/VERSION" | tr -d '\r' | xargs)"
 fi
-DEFAULT_APP_VERSION="${APP_VERSION:-${VERSION_FILE_VALUE:-latest}}"
+DEFAULT_SERVER_IMAGE="${SERVER_IMAGE:-qlicker/qlicker-server}"
+DEFAULT_CLIENT_IMAGE="${CLIENT_IMAGE:-qlicker/qlicker-client}"
+SERVER_IMAGE_REPO="$(extract_image_repo "$DEFAULT_SERVER_IMAGE" "qlicker/qlicker-server")"
+CLIENT_IMAGE_REPO="$(extract_image_repo "$DEFAULT_CLIENT_IMAGE" "qlicker/qlicker-client")"
+DEFAULT_SERVER_IMAGE_TAG="$(extract_image_tag "$DEFAULT_SERVER_IMAGE" "$VERSION_FILE_VALUE")"
+DEFAULT_CLIENT_IMAGE_TAG="$(extract_image_tag "$DEFAULT_CLIENT_IMAGE" "$VERSION_FILE_VALUE")"
+# Existing latest references must be replaced deliberately with a published tag.
+[ "${DEFAULT_SERVER_IMAGE_TAG,,}" != latest ] || DEFAULT_SERVER_IMAGE_TAG="$VERSION_FILE_VALUE"
+[ "${DEFAULT_CLIENT_IMAGE_TAG,,}" != latest ] || DEFAULT_CLIENT_IMAGE_TAG="$VERSION_FILE_VALUE"
+read_release_tag() {
+  local label="$1" default="$2" input tag
+  while true; do
+    read -r -p "$label image release tag [$default]: " input
+    tag="${input:-$default}"
+    if [[ "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] && [ "${tag,,}" != latest ]; then
+      REPLY="$tag"
+      return
+    fi
+    error 'Enter an explicit published release tag; latest is not allowed.'
+  done
+}
+read_release_tag Server "$DEFAULT_SERVER_IMAGE_TAG"
+SERVER_IMAGE="${SERVER_IMAGE_REPO}:$REPLY"
+SERVER_IMAGE_TAG="$REPLY"
+read_release_tag Client "$DEFAULT_CLIENT_IMAGE_TAG"
+CLIENT_IMAGE="${CLIENT_IMAGE_REPO}:$REPLY"
+DEFAULT_APP_VERSION="${APP_VERSION:-$SERVER_IMAGE_TAG}"
 read -r -p "App version label [$DEFAULT_APP_VERSION]: " APP_VERSION_INPUT
 APP_VERSION="${APP_VERSION_INPUT:-$DEFAULT_APP_VERSION}"
 info "Using SERVER_IMAGE=$SERVER_IMAGE"
@@ -807,7 +821,7 @@ FORCE_PULL_IMAGES=false
 prompt_yes_no "Pull app images now?" "true" PULL_IMAGES_NOW
 if [ "$PULL_IMAGES_NOW" = true ]; then
   echo "  Choose whether to refresh tags even if images already exist locally."
-  echo "  Use this to update mutable tags such as :latest."
+  echo "  Use this if you deliberately rebuilt an existing release tag."
   prompt_yes_no "Force pull and refresh existing tags?" "false" FORCE_PULL_IMAGES
   pull_required_images "$FORCE_PULL_IMAGES"
   info "Image pull step completed."

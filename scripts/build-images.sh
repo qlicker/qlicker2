@@ -8,11 +8,11 @@
 # Usage:
 #   ./scripts/build-images.sh                        # Build with default tag
 #   ./scripts/build-images.sh --tag v2.0.0           # Build with specific tag
-#   ./scripts/build-images.sh --tag latest --push    # Build and push
+#   ./scripts/build-images.sh --tag v2.0.0.e9 --push    # Build and push
 #   ./scripts/build-images.sh --registry ghcr.io/org # Use specific registry
 #
 # Options:
-#   --tag TAG          Image tag (default: VERSION file value, else latest)
+#   --tag TAG          Image tag (default: VERSION file value; required if VERSION is missing)
 #   --registry REG     Registry prefix (default: qlicker)
 #   --app-version VER  Runtime app version baked into images (default: TAG)
 #   --push             Push images after building
@@ -26,7 +26,7 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 VERSION_FILE="$PROJECT_ROOT/VERSION"
 
 # Defaults
-DEFAULT_TAG="latest"
+DEFAULT_TAG=""
 if [ -f "$VERSION_FILE" ]; then
   VERSION_FROM_FILE="$(head -n 1 "$VERSION_FILE" | tr -d '\r' | xargs)"
   if [ -n "$VERSION_FROM_FILE" ]; then
@@ -56,6 +56,11 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown argument: $1"; exit 1 ;;
   esac
 done
+
+if [[ ! "$TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || [ "${TAG,,}" = latest ]; then
+  echo 'A valid explicit release tag is required; latest is not allowed. Set VERSION or pass --tag.' >&2
+  exit 1
+fi
 
 if [ -z "$APP_VERSION" ]; then
   APP_VERSION="$TAG"
@@ -96,22 +101,11 @@ docker build $NO_CACHE $PULL \
 
 info "Client image built: $CLIENT_IMAGE"
 
-# ---- Also tag as latest if tag is not already "latest" -----------------------
-if [ "$TAG" != "latest" ]; then
-  docker tag "$SERVER_IMAGE" "$REGISTRY/qlicker-server:latest"
-  docker tag "$CLIENT_IMAGE" "$REGISTRY/qlicker-client:latest"
-  info "Also tagged as :latest"
-fi
-
 # ---- Push if requested -------------------------------------------------------
 if [ "$PUSH" = true ]; then
   info "Pushing images..."
   docker push "$SERVER_IMAGE"
   docker push "$CLIENT_IMAGE"
-  if [ "$TAG" != "latest" ]; then
-    docker push "$REGISTRY/qlicker-server:latest"
-    docker push "$REGISTRY/qlicker-client:latest"
-  fi
   info "Images pushed to $REGISTRY"
 fi
 
@@ -120,7 +114,7 @@ info "Done! Images:"
 echo "  $SERVER_IMAGE"
 echo "  $CLIENT_IMAGE"
 echo ""
-echo "  To use in production_setup/docker-compose.yml, update the server/client"
-echo "  service definitions to use 'image:' instead of 'build:':"
-echo "    image: $SERVER_IMAGE"
-echo "    image: $CLIENT_IMAGE"
+echo "  Set these values in production_setup/.env before running ./update.sh --no-backup:"
+echo "    SERVER_IMAGE=$SERVER_IMAGE"
+echo "    CLIENT_IMAGE=$CLIENT_IMAGE"
+echo "    APP_VERSION=$APP_VERSION"

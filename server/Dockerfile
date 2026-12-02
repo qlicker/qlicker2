@@ -1,11 +1,11 @@
-FROM node:24-alpine AS builder
+FROM node:24.22.3-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --only=production
 COPY src/ ./src/
 COPY scripts/repair-question-references.js ./scripts/repair-question-references.js
 
-FROM node:24-alpine
+FROM node:24.22.3-alpine
 WORKDIR /app
 ARG APP_VERSION=dev
 ENV APP_VERSION=$APP_VERSION
