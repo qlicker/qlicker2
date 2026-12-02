@@ -62,7 +62,7 @@ if (args[0] === 'exec') {
     else if (rest.includes('--images')) console.log((scenario.images || ['registry.example/qlicker:v2.0.0', 'redis:7.4.12-alpine']).join('\\n'));
     else throw new Error('Unexpected config command');
   } else if (action === 'up' && rest.includes('--help')) {
-    console.log(scenario.oldCompose ? '--detach' : '--wait --wait-timeout');
+    console.log(scenario.oldCompose ? '--detach' : scenario.noUpPull ? '--wait --wait-timeout' : '--wait --wait-timeout --pull');
   } else if (action === 'ps') {
     if (rest.includes('--services')) console.log(scenario.running.join('\\n'));
     else if (rest.at(-1) === 'mongo') console.log(scenario.noMongo ? '' : 'existing-mongo');
@@ -76,6 +76,10 @@ if (args[0] === 'exec') {
   } else if (action === 'start') {
     if (scenario.failRecovery) fail();
   } else if (action === 'run') {
+    if (scenario.noRunPull && rest.includes('--pull')) {
+      console.error('unknown flag: --pull');
+      fail();
+    }
     if (scenario.fail === 'backup') fail();
   } else if (action === 'up') {
     if (scenario.fail === 'databases' && rest.at(-1) === 'redis') fail();
@@ -120,7 +124,7 @@ test('infrastructure update works from production_setup alone and checks every r
   assert.ok(actions.indexOf('run') < result.commands.findIndex(command => command[0] === 'up' && command.includes('mongo')));
   assert.deepEqual(result.commands.find(command => command[0] === 'stop'), ['stop', ...writers]);
   assert.deepEqual(result.commands.find(command => command[0] === 'run'), [
-    'run', '--rm', '--no-deps', '-T', '--pull', 'never', '-e', 'BACKUP_RUNTIME=container', '--entrypoint', '/bin/sh',
+    'run', '--rm', '--no-deps', '-T', '-e', 'BACKUP_RUNTIME=container', '--entrypoint', '/bin/sh',
     'backup-manager', '/scripts/backup.sh', '--label', 'manual',
   ]);
   const changed = updates(result);
@@ -143,7 +147,7 @@ test('infrastructure update works from production_setup alone and checks every r
   assert.match(result.output, /Update complete/);
 });
 
-for (const scenario of [{ fail: 'config' }, { oldCompose: true }, { noMongo: true }, { fail: 'pull' }, { services: services.filter(service => service !== 'backup-manager') }]) {
+for (const scenario of [{ fail: 'config' }, { oldCompose: true }, { noUpPull: true }, { noMongo: true }, { fail: 'pull' }, { services: services.filter(service => service !== 'backup-manager') }]) {
   test(`preflight/pull failure leaves production untouched: ${JSON.stringify(scenario)}`, async t => {
     const result = await (await fixture(t, scenario)).run(['--infrastructure']);
     assert.notEqual(result.code, 0);
@@ -168,6 +172,7 @@ test('backup failure stays a failure when restarting old services also fails', a
   const result = await (await fixture(t, { fail: 'backup', failRecovery: true })).run(['--infrastructure']);
   assert.equal(result.code, 17);
   assert.match(result.output, /Could not restart all previous services/);
+  assert.match(result.output, /\.env still describes the intended update/);
 });
 
 for (const scenario of [{ fail: 'databases' }, { fail: 'applications' }, { failReplica: 'api-two' }, { replicas: [] }]) {
@@ -313,4 +318,19 @@ test('accepts explicit tags with registry ports and digest pins', async t => {
   const f = await fixture(t, { images: ['registry.example:5000/qlicker:v2.0.0', `redis@sha256:${'a'.repeat(64)}`] });
   const result = await f.run(['--no-backup']);
   assert.equal(result.code, 0, result.output);
+});
+
+// Older Compose releases expose --pull for up, but reject it for run.
+test('infrastructure backup and update work when Compose run has no --pull option', async t => {
+  const result = await (await fixture(t, { noRunPull: true })).run(['--infrastructure']);
+  assert.equal(result.code, 0, result.output);
+  const backup = result.commands.findIndex(command => command[0] === 'run');
+  assert.ok(backup > result.commands.findIndex(command => command[0] === 'pull'));
+  assert.ok(backup > result.commands.findIndex(command => command[0] === 'stop'));
+  assert.ok(!result.commands[backup].includes('--pull'));
+  assert.ok(result.commands[backup].includes('--no-deps'));
+  assert.equal(updates(result).length, 5);
+  assert.ok(updates(result).every(command => command.includes('--pull') && command.includes('never')));
+  assert.match(result.output, /Backup completed successfully/);
+  assert.match(result.output, /Update complete/);
 });

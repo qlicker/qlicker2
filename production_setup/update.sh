@@ -68,6 +68,7 @@ on_exit() {
   if [ "$status" -ne 0 ] && [ "$MAINTENANCE_STARTED" = true ]; then
     if [ "$REPLACEMENT_STARTED" = false ]; then
       error 'Update aborted before container replacement. Restarting previously running application services with their existing images.'
+      error '.env still describes the intended update; existing containers keep their old configuration until a successful retry.'
       if [ "${#PREVIOUSLY_RUNNING[@]}" -gt 0 ]; then
         "${COMPOSE[@]}" start "${PREVIOUSLY_RUNNING[@]}" || error 'Could not restart all previous services. Inspect docker compose ps and logs.'
       fi
@@ -105,8 +106,8 @@ while IFS= read -r image; do
   exit 1
 done <<< "$images"
 up_help=$("${COMPOSE[@]}" up --help)
-if [[ "$up_help" != *'--wait-timeout'* ]]; then
-  error 'Docker Compose v2 with up --wait and --wait-timeout is required. Upgrade Compose before updating.'
+if [[ "$up_help" != *'--wait-timeout'* || "$up_help" != *'--pull'* ]]; then
+  error 'Docker Compose v2 with up --wait, --wait-timeout, and --pull is required. Upgrade Compose before updating.'
   exit 1
 fi
 services=$("${COMPOSE[@]}" config --services)
@@ -152,7 +153,9 @@ fi
 if [ "$SKIP_BACKUP" = false ]; then
   if [ "$UPDATE_INFRASTRUCTURE" = true ]; then
     info 'Creating a database backup with application writers stopped.'
-    "${COMPOSE[@]}" run --rm --no-deps -T --pull never \
+    # The explicit pull above already cached this tagged image. Older Compose
+    # versions support up --pull but not run --pull, so omit it for the backup.
+    "${COMPOSE[@]}" run --rm --no-deps -T \
       -e BACKUP_RUNTIME=container --entrypoint /bin/sh \
       backup-manager /scripts/backup.sh --label manual
   else

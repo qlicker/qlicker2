@@ -741,6 +741,10 @@ The backup covers MongoDB, not uploads or external object storage; keep the usua
 
 If replacement fails, the command exits nonzero and prints recovery guidance. Inspect `docker compose ps` and `docker compose logs --tail=100`, correct the error, and rerun **the same mode**. Ordinary failures can leave some application containers updated, with infrastructure untouched. Infrastructure-mode failures before API readiness leave public traffic stopped; later failures may leave a reachable but incomplete deployment. There is no automatic database downgrade or restore. Keep volumes intact. For an application rollback, set the previous application image tags in `.env` and rerun the ordinary update; database recovery requires a separate, deliberate restore procedure.
 
+If an older updater fails at the backup step with `unknown flag: --pull`, the production Compose version supports `up --pull` but not `run --pull`. The image downloads have already succeeded. Update `update.sh`, or remove `--pull never` only from its `run --rm --no-deps -T` backup command; retain it on the `up` commands. The backup uses the tagged image cached by the preceding explicit pull. Keep the intended release references in `.env` and retry `./update.sh --infrastructure` during maintenance, with the backup enabled. No application rebuild or database restore is needed for this script-only fix.
+
+A failure before replacement restarts existing containers without applying the new `.env` or image references. That leaves running images/configuration older than the desired configuration on disk, intentionally. Do not use a bare `docker compose up -d` just to resolve the mismatch: it would apply pending changes outside the updater's backup/readiness sequence. If postponing the update, preserve the intended configuration separately and restore the previous deployment configuration before other operations that recreate services.
+
 After either mode, check login, live updates, SMTP/SSO, and the next scheduled backup.
 
 ### Enabling MongoDB and Redis Authentication on an Existing Live Deployment
